@@ -11,8 +11,8 @@
 //! chrono = "0.4.39"
 //! crossterm = "0.28.1"
 //! dirs = "5.0.1"
-//! ratatui = "0.29.0"
-//! tui-markdown = "0.3.0"
+//! ratatui = "=0.29.0"
+//! tui-markdown = { version = "=0.3.0", default-features = false }
 //! ```
 
 use std::{
