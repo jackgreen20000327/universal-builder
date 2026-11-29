@@ -1,59 +1,39 @@
-
 name: Universal Build & Release
 
+# Manual only. Repository file changes never start this workflow.
 on:
   workflow_dispatch:
     inputs:
       platform:
-        description: 目标操作系统
+        description: Target operating system
         type: choice
         default: all
-        options:
-          - all
-          - linux
-          - windows
-          - macos
-
+        options: [all, linux, windows, macos]
       arch:
-        description: 目标 CPU 架构
+        description: Target CPU architecture
         type: choice
         default: all
-        options:
-          - all
-          - amd64
-          - arm64
-
+        options: [all, amd64, arm64]
       language:
-        description: 编程语言
+        description: Language to build
         type: choice
         default: auto
-        options:
-          - auto
-          - go
-          - c
-          - cpp
-          - rust
-
+        options: [auto, go, c, cpp, rust]
       build_type:
-        description: 编译模式
+        description: Build mode
         type: choice
         default: Release
-        options:
-          - Release
-          - Debug
-
+        options: [Release, Debug]
       source_dir:
-        description: 项目源码目录
+        description: Source directory
         type: string
-        default: "."
-
+        default: .
       tag:
-        description: Release 标签（留空自动生成）
+        description: Release tag (empty = automatic)
         type: string
         required: false
-
       split_size:
-        description: 分卷大小 MiB（最大 1900）
+        description: Archive part size in MiB (1-1900)
         type: string
         default: "1900"
 
@@ -61,21 +41,13 @@ permissions:
   contents: write
 
 jobs:
-
-  # ========================================
-  # 生成目标平台矩阵
-  # ========================================
-
   prepare:
     runs-on: ubuntu-latest
-
     outputs:
       matrix: ${{ steps.config.outputs.matrix }}
       tag: ${{ steps.config.outputs.tag }}
-
     steps:
-      - name: Generate build matrix
-        id: config
+      - id: config
         env:
           PLATFORM: ${{ inputs.platform }}
           ARCH: ${{ inputs.arch }}
@@ -84,106 +56,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           python3 <<'PY'
-          import os
-          import json
-
+          import json, os
           targets = [
-              {
-                  "platform": "linux",
-                  "arch": "amd64",
-                  "runner": "ubuntu-24.04"
-              },
-              {
-                  "platform": "linux",
-                  "arch": "arm64",
-                  "runner": "ubuntu-24.04-arm"
-              },
-              {
-                  "platform": "windows",
-                  "arch": "amd64",
-                  "runner": "windows-2025"
-              },
-              {
-                  "platform": "windows",
-                  "arch": "arm64",
-                  "runner": "windows-11-arm"
-              },
-              {
-                  "platform": "macos",
-                  "arch": "amd64",
-                  "runner": "macos-15-intel"
-              },
-              {
-                  "platform": "macos",
-                  "arch": "arm64",
-                  "runner": "macos-15"
-              }
+              {"platform":"linux", "arch":"amd64", "runner":"ubuntu-24.04"},
+              {"platform":"linux", "arch":"arm64", "runner":"ubuntu-24.04-arm"},
+              {"platform":"windows", "arch":"amd64", "runner":"windows-2025"},
+              {"platform":"windows", "arch":"arm64", "runner":"windows-11-arm"},
+              {"platform":"macos", "arch":"amd64", "runner":"macos-15-intel"},
+              {"platform":"macos", "arch":"arm64", "runner":"macos-15"},
           ]
-
-          platform = os.environ["PLATFORM"]
-          arch = os.environ["ARCH"]
-
-          matrix = [
-              t for t in targets
-              if platform in ("all", t["platform"])
-              and arch in ("all", t["arch"])
-          ]
-
+          platform, arch = os.environ["PLATFORM"], os.environ["ARCH"]
+          matrix = [t for t in targets if platform in ("all", t["platform"])
+                    and arch in ("all", t["arch"])]
           size = int(os.environ["SPLIT_SIZE"])
-
-          if not 1 <= size <= 1900:
-              raise ValueError("split_size must be 1-1900 MiB")
-
-          if not matrix:
-              raise RuntimeError("No matching targets")
-
-          tag = os.environ["TAG"].strip()
-
-          if not tag:
-              tag = (
-                  "build-"
-                  + os.environ["GITHUB_RUN_ID"]
-                  + "-"
-                  + os.environ["GITHUB_RUN_ATTEMPT"]
-              )
-
+          if not matrix or not 1 <= size <= 1900:
+              raise RuntimeError("Choose at least one target and a split size of 1-1900 MiB")
+          tag = os.environ["TAG"].strip() or f"build-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("matrix=" + json.dumps({
-                  "include": matrix
-              }) + "\n")
+              f.write("matrix=" + json.dumps({"include": matrix}) + "\n")
               f.write("tag=" + tag + "\n")
           PY
-
-      # 统一创建草稿 Release
-      # 防止多个编译任务同时创建 Release
 
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.config.outputs.tag }}
         run: |
-          if ! gh release view "$TAG" \
-            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1
-          then
-            gh release create "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$TAG" \
-              --generate-notes \
-              --draft
-          fi
-
-  # ========================================
-  # 多平台编译
-  # ========================================
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$TAG" --generate-notes --draft
 
   build:
     needs: prepare
-
     name: ${{ matrix.platform }}-${{ matrix.arch }}
-
     runs-on: ${{ matrix.runner }}
 
     strategy:
@@ -200,35 +106,24 @@ jobs:
       LANGUAGE: ${{ inputs.language }}
       BUILD_TYPE: ${{ inputs.build_type }}
       SOURCE_DIR: ${{ inputs.source_dir }}
-      SPLIT_SIZE: ${{ inputs.split_size }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      SPLIT_SIZE: ${{ inputs.split_size }}
       OUTPUT_DIR: ${{ runner.temp }}/compiled
-      RELEASE_DIR: ${{ runner.temp }}/release-files
       BUILD_DIR: ${{ runner.temp }}/native-build
+      RELEASE_DIR: ${{ runner.temp }}/release-files
 
     steps:
-
-      # ====================================
-      # 获取源码
-      # ====================================
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
           lfs: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # ====================================
-      # 自动识别语言
-      # ====================================
-
-      - name: Detect languages
+      - name: Detect source types
         id: detect
         run: |
           python <<'PY'
@@ -239,137 +134,75 @@ jobs:
           selected = os.environ["LANGUAGE"]
 
           if not root.is_dir():
-              raise RuntimeError("Source directory not found")
+              raise RuntimeError(f"Source directory not found: {root}")
 
-          excluded = {
-              ".git", ".github", "vendor",
-              "target", "build", "dist",
-              "node_modules", "third_party"
+          ignored = {
+              ".git", ".github", "target", "build", "dist",
+              "vendor", "node_modules", "third_party"
           }
 
           files = []
 
           for base, dirs, names in os.walk(root):
-              dirs[:] = [
-                  d for d in dirs if d not in excluded
-              ]
+              dirs[:] = [d for d in dirs if d not in ignored]
+              files += [Path(base) / n for n in names]
 
-              files.extend(
-                  Path(base) / n for n in names
-              )
+          inline_rust = any(
+              p.suffix == ".rs"
+              and "```cargo" in p.read_text(
+                  encoding="utf-8",
+                  errors="ignore"
+              )[:16384]
+              for p in files
+          )
 
           detected = {
-              "go": any(
-                  p.suffix == ".go" for p in files
-              ),
-              "rust": any(
-                  p.name == "Cargo.toml" for p in files
-              ),
-              "c": any(
-                  p.suffix == ".c" for p in files
-              ),
+              "go": any(p.suffix == ".go" for p in files),
+              "rust": any(p.name == "Cargo.toml" for p in files)
+                      or inline_rust,
+              "c": any(p.suffix == ".c" for p in files),
               "cpp": any(
-                  p.suffix in {
-                      ".cpp", ".cc", ".cxx", ".C"
-                  } for p in files
-              )
+                  p.suffix in {".cpp", ".cc", ".cxx", ".C"}
+                  for p in files
+              ),
           }
 
           if selected != "auto":
               detected = {
-                  k: k == selected for k in detected
+                  name: name == selected
+                  for name in detected
               }
 
           if not any(detected.values()):
-              raise RuntimeError("No supported language")
+              raise RuntimeError("No supported source found")
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              for lang, enabled in detected.items():
-                  value = str(enabled).lower()
-                  f.write(f"{lang}={value}\n")
-                  print(f"{lang}: {value}")
+              for name, value in detected.items():
+                  f.write(f"{name}={str(value).lower()}\n")
           PY
 
-      # ====================================
-      # Linux 编译环境
-      # ====================================
-
-      - name: Install Linux dependencies
+      - name: Install native build tools (Linux)
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-
           sudo apt-get install -y \
-            build-essential \
-            gcc \
-            g++ \
-            clang \
-            llvm \
-            cmake \
-            ninja-build \
-            meson \
-            make \
-            autoconf \
-            automake \
-            libtool \
-            pkg-config \
-            libssl-dev \
-            zlib1g-dev \
-            libcurl4-openssl-dev \
-            libsqlite3-dev \
-            libffi-dev \
-            libbz2-dev \
-            liblzma-dev \
-            protobuf-compiler \
-            libprotobuf-dev \
-            git-lfs
+            build-essential cmake ninja-build meson \
+            pkg-config autoconf automake libtool
 
-      # ====================================
-      # macOS 编译环境
-      # ====================================
-
-      - name: Install macOS dependencies
+      - name: Install native build tools (macOS)
         if: matrix.platform == 'macos'
         run: |
-          brew install \
-            cmake \
-            ninja \
-            meson \
-            pkg-config \
-            autoconf \
-            automake \
-            libtool \
-            openssl@3 \
-            curl \
-            zlib \
-            sqlite \
-            protobuf
+          brew install cmake ninja meson pkg-config autoconf automake libtool
 
-          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig" \
-            >> "$GITHUB_ENV"
-
-      # ====================================
-      # Windows MSVC 编译环境
-      # ====================================
-
-      - name: Setup MSVC
+      - name: Enable MSVC (Windows)
         if: matrix.platform == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch == 'amd64' && 'x64' || 'arm64' }}
 
-      - name: Install Windows build tools
+      - name: Install native build tools (Windows)
         if: matrix.platform == 'windows'
-        run: |
-          python -m pip install --upgrade \
-            cmake ninja meson
-
-          echo "CC=cl" >> "$GITHUB_ENV"
-          echo "CXX=cl" >> "$GITHUB_ENV"
-
-      # ====================================
-      # 初始化 Go
-      # ====================================
+        run: python -m pip install --upgrade cmake ninja meson
 
       - name: Setup Go
         if: steps.detect.outputs.go == 'true'
@@ -378,836 +211,380 @@ jobs:
           go-version: stable
           cache: false
 
-      # ====================================
-      # 初始化 Rust
-      # ====================================
-
       - name: Setup Rust
         if: steps.detect.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      # ====================================
-      # 创建输出目录
-      # ====================================
+      - name: Setup rust-script
+        if: steps.detect.outputs.rust == 'true'
+        run: cargo install rust-script --locked
 
-      - name: Initialize directories
-        run: |
-          mkdir -p \
-            "$OUTPUT_DIR" \
-            "$RELEASE_DIR" \
-            "$BUILD_DIR"
+      - name: Initialise output directories
+        run: mkdir -p "$OUTPUT_DIR" "$BUILD_DIR" "$RELEASE_DIR"
 
-      # ====================================
-      # 可选自定义系统依赖
-      # ====================================
-
-      - name: Install repository dependencies
-        run: |
-          set -euo pipefail
-
-          cd "$SOURCE_DIR"
-
-          if [[ "$PLATFORM" == "linux" ]]; then
-            if [[ -f .ci/dependencies-linux.txt ]]; then
-              grep -Ev '^[[:space:]]*(#|$)' \
-                .ci/dependencies-linux.txt |
-                xargs -r sudo apt-get install -y
-            fi
-          fi
-
-          if [[ "$PLATFORM" == "macos" ]]; then
-            if [[ -f .ci/dependencies-macos.txt ]]; then
-              grep -Ev '^[[:space:]]*(#|$)' \
-                .ci/dependencies-macos.txt |
-                xargs brew install
-            fi
-          fi
-
-          if [[ -f ".ci/setup-${PLATFORM}.sh" ]]; then
-            bash ".ci/setup-${PLATFORM}.sh"
-          fi
-
-      # ====================================
-      # Go 自动依赖与编译
-      # ====================================
-
-      - name: Build Go
+      - name: Build Go programs
         if: steps.detect.outputs.go == 'true'
         run: |
           set -euo pipefail
-
           cd "$SOURCE_DIR"
-
-          export GOARCH="$ARCH"
-
-          case "$PLATFORM" in
-            linux) export GOOS=linux ;;
-            windows) export GOOS=windows ;;
-            macos) export GOOS=darwin ;;
-          esac
-
-          if [[ "$PLATFORM" == "windows" ]]; then
-            export CGO_ENABLED="${CGO_ENABLED:-0}"
-          fi
-
-          EXT=""
-          if [[ "$PLATFORM" == "windows" ]]; then
-            EXT=".exe"
-          fi
-
           mkdir -p "$OUTPUT_DIR/go"
 
-          if [[ ! -f go.mod && ! -f go.work ]]; then
-            if ! find . -name go.mod -print -quit |
-              grep -q .
-            then
-              go mod init "github.com/$GITHUB_REPOSITORY"
-            fi
+          case "$PLATFORM" in
+            linux) GOOS=linux ;;
+            windows) GOOS=windows ;;
+            macos) GOOS=darwin ;;
+          esac
+
+          export GOOS GOARCH="$ARCH"
+
+          if [[ "$PLATFORM" == windows ]]; then
+            export CGO_ENABLED=0
           fi
 
-          while IFS= read -r -d '' MOD; do
-            (
-              cd "$(dirname "$MOD")"
+          ext=""
+          [[ "$PLATFORM" == windows ]] && ext=".exe"
 
-              go mod tidy
+          while IFS= read -r -d '' mod; do
+            dir="$(dirname "$mod")"
+            name="$(basename "$dir")"
+
+            (
+              cd "$dir"
               go mod download
 
-              MODULE=$(go list -m -f '{{.Path}}' |
-                head -n 1)
-
-              go list \
-                -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' \
-                ./... |
-              while IFS= read -r PKG; do
-
-                [[ -z "$PKG" ]] && continue
-
-                NAME="${PKG##*/}"
-
-                if [[ "$PKG" == "$MODULE" ]]; then
-                  NAME="${MODULE##*/}"
-                fi
-
-                ID=$(python -c \
-                  'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' \
-                  "$PKG")
-
-                DEST="$OUTPUT_DIR/go/${NAME}-${ID}${EXT}"
-
-                if [[ "$BUILD_TYPE" == "Release" ]]; then
-                  go build \
-                    -trimpath \
-                    -ldflags="-s -w" \
-                    -o "$DEST" \
-                    "$PKG"
-                else
-                  go build \
-                    -gcflags="all=-N -l" \
-                    -o "$DEST" \
-                    "$PKG"
-                fi
-
-              done
+              if [[ "$BUILD_TYPE" == Release ]]; then
+                go build -trimpath -ldflags="-s -w" \
+                  -o "$OUTPUT_DIR/go/$name$ext" .
+              else
+                go build \
+                  -o "$OUTPUT_DIR/go/$name$ext" .
+              fi
             )
-          done < <(
-            find . \
-              -type d \( \
-                -name .git -o \
-                -name vendor -o \
-                -name target \
-              \) -prune -o \
-              -name go.mod -print0
-          )
+          done < <(find . -name go.mod -print0)
 
-      # ====================================
-      # Rust 自动依赖与编译
-      # ====================================
-
-      - name: Build Rust
+      - name: Build Cargo projects and standalone Rust scripts
         if: steps.detect.outputs.rust == 'true'
         run: |
           set -euo pipefail
-
           cd "$SOURCE_DIR"
-
           mkdir -p "$OUTPUT_DIR/rust"
 
           python <<'PY'
-          import os
-          import json
-          import shutil
           import hashlib
+          import json
+          import os
+          import shutil
           import subprocess
           from pathlib import Path
 
           root = Path.cwd()
-          output = Path(os.environ["OUTPUT_DIR"]) / "rust"
+          out = Path(os.environ["OUTPUT_DIR"]) / "rust"
 
-          excluded = {
+          ignored = {
               ".git", "target", "vendor",
               "build", "third_party"
           }
 
+          release = os.environ["BUILD_TYPE"] == "Release"
+          profile = "release" if release else "debug"
+
           manifests = []
+          cargo_roots = set()
 
-          for base, dirs, files in os.walk(root):
-              dirs[:] = [
-                  d for d in dirs if d not in excluded
-              ]
+          for base, dirs, names in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in ignored]
 
-              if "Cargo.toml" in files:
-                  manifests.append(
-                      Path(base) / "Cargo.toml"
-                  )
-
-          workspaces = set()
+              if "Cargo.toml" in names:
+                  manifests.append(Path(base) / "Cargo.toml")
 
           for manifest in manifests:
-              metadata = json.loads(
-                  subprocess.check_output([
-                      "cargo", "metadata",
-                      "--no-deps",
-                      "--format-version", "1",
-                      "--manifest-path", str(manifest)
-                  ], text=True)
+              meta = json.loads(
+                  subprocess.check_output(
+                      [
+                          "cargo", "metadata",
+                          "--no-deps",
+                          "--format-version=1",
+                          "--manifest-path", str(manifest),
+                      ],
+                      text=True,
+                  )
               )
 
-              workspace = Path(
-                  metadata["workspace_root"]
-              )
+              workspace = Path(meta["workspace_root"]).resolve()
 
-              if workspace in workspaces:
+              if workspace in cargo_roots:
                   continue
 
-              workspaces.add(workspace)
+              cargo_roots.add(workspace)
 
-              subprocess.run(
-                  ["cargo", "fetch"],
-                  cwd=workspace,
-                  check=True
-              )
+              command = ["cargo", "build", "--workspace"]
 
-              command = [
-                  "cargo", "build",
-                  "--workspace",
-                  "--message-format=json"
-              ]
-
-              if os.environ["BUILD_TYPE"] == "Release":
+              if release:
                   command.append("--release")
 
-              process = subprocess.Popen(
-                  command,
-                  cwd=workspace,
-                  stdout=subprocess.PIPE,
-                  text=True
-              )
+              subprocess.run(command, cwd=workspace, check=True)
 
-              for line in process.stdout:
-                  try:
-                      item = json.loads(line)
-                  except json.JSONDecodeError:
-                      print(line)
-                      continue
+              target = Path(meta["target_directory"]) / profile
 
-                  if item.get("reason") == "compiler-message":
-                      msg = item.get("message", {})
-                      print(msg.get("rendered") or "")
+              for package in meta["packages"]:
+                  for item in package["targets"]:
+                      if "bin" not in item["kind"]:
+                          continue
 
-                  if item.get("reason") != "compiler-artifact":
-                      continue
-
-                  executable = item.get("executable")
-
-                  if executable:
-                      src = Path(executable)
-
-                      identity = (
-                          str(workspace)
-                          + item.get("package_id", "")
+                      suffix = (
+                          ".exe"
+                          if os.environ["PLATFORM"] == "windows"
+                          else ""
                       )
 
-                      uid = hashlib.sha256(
-                          identity.encode()
-                      ).hexdigest()[:8]
+                      executable = target / (item["name"] + suffix)
 
-                      dst = output / (
-                          src.stem + "-" + uid + src.suffix
-                      )
+                      if executable.is_file():
+                          shutil.copy2(executable, out / executable.name)
 
-                      shutil.copy2(src, dst)
+          for base, dirs, names in os.walk(root):
+              dirs[:] = [d for d in dirs if d not in ignored]
 
-                  elif any(
-                      k in item.get("target", {}).get("kind", [])
-                      for k in ("cdylib", "staticlib", "dylib")
+              for name in names:
+                  script = Path(base) / name
+
+                  if script.suffix != ".rs":
+                      continue
+
+                  if any(
+                      parent in script.resolve().parents
+                      for parent in cargo_roots
                   ):
-                      for filename in item.get("filenames", []):
-                          src = Path(filename)
+                      continue
 
-                          if src.suffix in {
-                              ".so", ".dll", ".dylib",
-                              ".a", ".lib"
-                          }:
-                              shutil.copy2(src, output / src.name)
+                  header = script.read_text(
+                      encoding="utf-8",
+                      errors="ignore",
+                  )[:16384]
 
-              if process.wait() != 0:
-                  raise RuntimeError(
-                      f"Rust build failed: {workspace}"
+                  if "```cargo" not in header:
+                      continue
+
+                  # This creates a temporary Cargo package. It never adds
+                  # Cargo.toml or generated files to the checked-out repo.
+                  package = Path(
+                      subprocess.check_output(
+                          ["rust-script", "--package", str(script)],
+                          text=True,
+                      ).strip()
                   )
+
+                  manifest = package / "Cargo.toml"
+
+                  command = [
+                      "cargo", "build",
+                      "--manifest-path", str(manifest),
+                  ]
+
+                  if release:
+                      command.append("--release")
+
+                  subprocess.run(command, check=True)
+
+                  meta = json.loads(
+                      subprocess.check_output(
+                          [
+                              "cargo", "metadata",
+                              "--no-deps",
+                              "--format-version=1",
+                              "--manifest-path", str(manifest),
+                          ],
+                          text=True,
+                      )
+                  )
+
+                  target = Path(meta["target_directory"]) / profile
+                  suffix = (
+                      ".exe"
+                      if os.environ["PLATFORM"] == "windows"
+                      else ""
+                  )
+
+                  for package_info in meta["packages"]:
+                      for item in package_info["targets"]:
+                          if "bin" not in item["kind"]:
+                              continue
+
+                          executable = target / (item["name"] + suffix)
+
+                          if not executable.is_file():
+                              raise RuntimeError(
+                                  f"Rust script binary not found: {executable}"
+                              )
+
+                          key = hashlib.sha256(
+                              str(script.resolve()).encode()
+                          ).hexdigest()[:8]
+
+                          shutil.copy2(
+                              executable,
+                              out / f"{script.stem}-{key}{suffix}",
+                          )
           PY
 
-      # ====================================
-      # C / C++ 自动构建系统识别
-      # ====================================
-
-      - name: Build C and C++
+      - name: Build C and C++ projects
         if: |
           steps.detect.outputs.c == 'true' ||
           steps.detect.outputs.cpp == 'true'
         run: |
           set -euo pipefail
-
           cd "$SOURCE_DIR"
+          mkdir -p "$OUTPUT_DIR/native"
 
-          NATIVE_OUT="$OUTPUT_DIR/native"
-          mkdir -p "$NATIVE_OUT"
+          if [[ -f CMakeLists.txt ]]; then
+            cmake -S . -B "$BUILD_DIR" -G Ninja \
+              -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+              -DCMAKE_INSTALL_PREFIX="$OUTPUT_DIR/native"
 
-          JOBS=$(python -c \
-            'import os; print(os.cpu_count() or 2)')
-
-          # 1. 自定义构建脚本
-
-          if [[ -f ".ci/build-${PLATFORM}.sh" ]]; then
-
-            bash ".ci/build-${PLATFORM}.sh"
-
-          # 2. CMake
-
-          elif [[ -f CMakeLists.txt ]]; then
-
-            ARGS=(
-              -S .
-              -B "$BUILD_DIR"
-              -G Ninja
-              "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
-              "-DCMAKE_INSTALL_PREFIX=$NATIVE_OUT"
-            )
-
-            # 自动识别 vcpkg 依赖清单
-
-            if [[ -f vcpkg.json ]]; then
-
-              VCPKG_DIR="$RUNNER_TEMP/vcpkg"
-
-              git clone --depth 1 \
-                https://github.com/microsoft/vcpkg.git \
-                "$VCPKG_DIR"
-
-              if [[ "$PLATFORM" == "windows" ]]; then
-                "$VCPKG_DIR/bootstrap-vcpkg.bat" \
-                  -disableMetrics
-              else
-                "$VCPKG_DIR/bootstrap-vcpkg.sh" \
-                  -disableMetrics
-              fi
-
-              case "$ARCH" in
-                amd64) VCPKG_ARCH=x64 ;;
-                arm64) VCPKG_ARCH=arm64 ;;
-              esac
-
-              case "$PLATFORM" in
-                linux) VCPKG_OS=linux ;;
-                windows) VCPKG_OS=windows ;;
-                macos) VCPKG_OS=osx ;;
-              esac
-
-              ARGS+=(
-                "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_DIR/scripts/buildsystems/vcpkg.cmake"
-                "-DVCPKG_TARGET_TRIPLET=$VCPKG_ARCH-$VCPKG_OS"
-              )
-            fi
-
-            # 自动识别 Conan 依赖
-
-            if [[ -f conanfile.txt || -f conanfile.py ]]; then
-
-              if [[ -f vcpkg.json ]]; then
-                echo "::error::Both Conan and vcpkg detected"
-                exit 1
-              fi
-
-              python -m pip install conan
-
-              conan profile detect --force
-
-              conan install . \
-                --output-folder="$BUILD_DIR/conan" \
-                --build=missing \
-                -s "build_type=$BUILD_TYPE" \
-                -g CMakeDeps \
-                -g CMakeToolchain
-
-              TOOLCHAIN=$(find "$BUILD_DIR/conan" \
-                -name conan_toolchain.cmake \
-                -print -quit)
-
-              ARGS+=(
-                "-DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN"
-              )
-            fi
-
-            cmake "${ARGS[@]}"
-
-            cmake --build "$BUILD_DIR" \
-              --parallel "$JOBS" \
-              --config "$BUILD_TYPE"
-
-            cmake --install "$BUILD_DIR" \
-              --config "$BUILD_TYPE"
-
-          # 3. Meson
+            cmake --build "$BUILD_DIR" --parallel
+            cmake --install "$BUILD_DIR" --config "$BUILD_TYPE"
 
           elif [[ -f meson.build ]]; then
-
-            MODE=release
-
-            if [[ "$BUILD_TYPE" == "Debug" ]]; then
-              MODE=debug
-            fi
+            mode=release
+            [[ "$BUILD_TYPE" == Debug ]] && mode=debug
 
             meson setup "$BUILD_DIR" \
-              --buildtype="$MODE" \
-              --prefix="$NATIVE_OUT"
+              --buildtype="$mode" \
+              --prefix="$OUTPUT_DIR/native"
 
-            meson compile \
-              -C "$BUILD_DIR" \
-              -j "$JOBS"
-
+            meson compile -C "$BUILD_DIR"
             meson install -C "$BUILD_DIR"
 
-          # 4. Autotools
-
-          elif [[ -f configure || -f configure.ac ]]; then
-
-            if [[ ! -f configure ]]; then
-              autoreconf -fi
-            fi
-
-            ./configure --prefix="$NATIVE_OUT"
-
-            make -j"$JOBS"
-            make install
-
-          # 5. Makefile
-
           elif [[ -f Makefile || -f makefile || -f GNUmakefile ]]; then
-
-            make -j"$JOBS"
-
-          # 6. 无构建配置时自动编译
+            make -j"$(python -c 'import os; print(os.cpu_count() or 2)')"
 
           else
-
-            python <<'PY'
-            import os
-            import shutil
-            import subprocess
-            from pathlib import Path
-
-            root = Path.cwd()
-            output = Path(os.environ["OUTPUT_DIR"]) / "native"
-
-            platform = os.environ["PLATFORM"]
-            language = os.environ["LANGUAGE"]
-            release = os.environ["BUILD_TYPE"] == "Release"
-
-            sources = []
-
-            for p in root.iterdir():
-                if not p.is_file():
-                    continue
-
-                if p.suffix in {
-                    ".c", ".cpp", ".cc", ".cxx", ".C"
-                }:
-                    sources.append(p)
-
-            if language == "c":
-                sources = [
-                    p for p in sources if p.suffix == ".c"
-                ]
-
-            if language == "cpp":
-                sources = [
-                    p for p in sources if p.suffix != ".c"
-                ]
-
-            if not sources:
-                raise RuntimeError(
-                    "No root-level C/C++ sources. "
-                    "Provide CMakeLists.txt or a build script."
-                )
-
-            cpp = any(
-                p.suffix != ".c" for p in sources
-            )
-
-            if platform == "windows":
-                compiler = "cl"
-                flags = [
-                    "/nologo",
-                    "/O2" if release else "/Od",
-                ]
-
-                if cpp:
-                    flags += ["/EHsc", "/std:c++17"]
-
-                destination = output / (root.name + ".exe")
-
-                command = [
-                    compiler,
-                    *flags,
-                    *map(str, sources),
-                    "/Fe:" + str(destination)
-                ]
-
-            else:
-                compiler = "g++" if cpp else "gcc"
-
-                flags = [
-                    "-O3" if release else "-O0",
-                    "-DNDEBUG" if release else "-g",
-                    "-std=c++17" if cpp else "-std=c11"
-                ]
-
-                command = [
-                    compiler,
-                    *flags,
-                    *map(str, sources),
-                    "-o", str(output / root.name)
-                ]
-
-            print(command)
-            subprocess.run(command, check=True)
-            PY
+            echo "::error::C/C++ needs CMakeLists.txt, meson.build, or a Makefile"
+            exit 1
           fi
 
-      # ====================================
-      # 收集 C/C++ 编译结果
-      # ====================================
-
-      - name: Collect native binaries
-        if: |
-          steps.detect.outputs.c == 'true' ||
-          steps.detect.outputs.cpp == 'true'
-        run: |
-          python <<'PY'
-          import os
-          import shutil
-          import hashlib
-          from pathlib import Path
-
-          output = Path(os.environ["OUTPUT_DIR"]) / "native"
-
-          roots = [
-              Path(os.environ["BUILD_DIR"]),
-              Path(os.environ["SOURCE_DIR"]).resolve()
-          ]
-
-          excluded = {
-              ".git", ".github", "vendor",
-              "target", "CMakeFiles",
-              "third_party", "conan",
-              "vcpkg_installed", "node_modules"
-          }
-
-          for root in roots:
-              if not root.exists():
-                  continue
-
-              for base, dirs, files in os.walk(root):
-                  dirs[:] = [
-                      d for d in dirs if d not in excluded
-                  ]
-
-                  for filename in files:
-                      src = Path(base) / filename
-
-                      if src.is_symlink():
-                          continue
-
-                      try:
-                          with src.open("rb") as f:
-                              magic = f.read(8)
-                      except OSError:
-                          continue
-
-                      binary = (
-                          magic.startswith(b"\x7fELF")
-                          or magic.startswith(b"MZ")
-                          or magic.startswith(b"!<arch>\n")
-                          or magic[:4] in {
-                              bytes.fromhex("feedface"),
-                              bytes.fromhex("feedfacf"),
-                              bytes.fromhex("cefaedfe"),
-                              bytes.fromhex("cffaedfe"),
-                              bytes.fromhex("cafebabe"),
-                              bytes.fromhex("cafebabf")
-                          }
-                      )
-
-                      if not binary:
-                          continue
-
-                      if src.suffix in {".o", ".obj"}:
-                          continue
-
-                      if src.name.startswith(("cmTC_", "conftest")):
-                          continue
-
-                      uid = hashlib.sha256(
-                          str(src).encode()
-                      ).hexdigest()[:8]
-
-                      destination = (
-                          output / "collected" / uid / src.name
-                      )
-
-                      destination.parent.mkdir(
-                          parents=True,
-                          exist_ok=True
-                      )
-
-                      shutil.copy2(src, destination)
-          PY
-
-      # ====================================
-      # 检查编译结果
-      # ====================================
-
-      - name: Verify build output
+      - name: Verify output
         run: |
           python <<'PY'
           import os
           from pathlib import Path
-
-          root = Path(os.environ["OUTPUT_DIR"])
 
           files = [
-              p for p in root.rglob("*")
+              p for p in Path(os.environ["OUTPUT_DIR"]).rglob("*")
               if p.is_file()
           ]
 
           if not files:
-              raise RuntimeError(
-                  "Build finished without publishable binaries"
-              )
+              raise RuntimeError("Build produced no files")
 
           for p in files:
               print(
-                  p.relative_to(root),
+                  p.relative_to(os.environ["OUTPUT_DIR"]),
                   p.stat().st_size,
-                  "bytes"
+                  "bytes",
               )
           PY
 
-      # ====================================
-      # 自动打包与大文件分卷
-      # ====================================
-
-      - name: Package and split
+      - name: Package files
         run: |
           python <<'PY'
-          import os
-          import json
-          import shutil
           import hashlib
+          import json
+          import os
+          import shutil
           from pathlib import Path
 
           source = Path(os.environ["OUTPUT_DIR"])
           release = Path(os.environ["RELEASE_DIR"])
 
-          platform = os.environ["PLATFORM"]
-          arch = os.environ["ARCH"]
-          mode = os.environ["BUILD_TYPE"].lower()
-
           repo = os.environ["GITHUB_REPOSITORY"].split("/")[-1]
-
-          name = f"{repo}-{platform}-{arch}-{mode}"
-
-          limit = int(os.environ["SPLIT_SIZE"]) * 1024**2
-
-          archive_type = (
-              "zip" if platform == "windows" else "gztar"
+          name = (
+              f"{repo}-"
+              f"{os.environ['PLATFORM']}-"
+              f"{os.environ['ARCH']}-"
+              f"{os.environ['BUILD_TYPE'].lower()}"
           )
 
           archive = Path(
               shutil.make_archive(
                   str(release / name),
-                  archive_type,
-                  root_dir=source
+                  "zip" if os.environ["PLATFORM"] == "windows" else "gztar",
+                  root_dir=source,
               )
           )
 
-          def sha256(path):
-              digest = hashlib.sha256()
+          def digest(path):
+              h = hashlib.sha256()
 
               with path.open("rb") as f:
                   for block in iter(
-                      lambda: f.read(8 * 1024**2), b""
+                      lambda: f.read(8 * 1024 * 1024),
+                      b"",
                   ):
-                      digest.update(block)
+                      h.update(block)
 
-              return digest.hexdigest()
+              return h.hexdigest()
 
-          manifest = {
-              "archive": archive.name,
-              "platform": platform,
-              "architecture": arch,
-              "build_type": mode,
-              "size": archive.stat().st_size,
-              "sha256": sha256(archive),
-              "parts": []
-          }
+          limit = int(os.environ["SPLIT_SIZE"]) * 1024**2
+          parts = []
 
           if archive.stat().st_size > limit:
-
-              print("Splitting large archive")
-
               with archive.open("rb") as src:
                   index = 1
 
-                  while True:
-                      block = src.read(8 * 1024**2)
-
-                      if not block:
-                          break
-
-                      part = release / (
-                          archive.name + f".part{index:04d}"
-                      )
-
-                      written = 0
-
-                      with part.open("wb") as dst:
-                          while block:
-                              remaining = limit - written
-
-                              if len(block) > remaining:
-                                  dst.write(block[:remaining])
-                                  src.seek(
-                                      -(len(block) - remaining),
-                                      os.SEEK_CUR
-                                  )
-                                  written += remaining
-                                  break
-
-                              dst.write(block)
-                              written += len(block)
-
-                              if written >= limit:
-                                  break
-
-                              block = src.read(
-                                  min(
-                                      8 * 1024**2,
-                                      limit - written
-                                  )
-                              )
-
-                      manifest["parts"].append({
-                          "name": part.name,
-                          "size": part.stat().st_size,
-                          "sha256": sha256(part)
-                      })
-
-                      print("Created", part.name)
+                  while block := src.read(limit):
+                      part = release / f"{archive.name}.part{index:04d}"
+                      part.write_bytes(block)
+                      parts.append(part)
                       index += 1
 
               archive.unlink()
 
           else:
-              manifest["parts"].append({
-                  "name": archive.name,
-                  "size": archive.stat().st_size,
-                  "sha256": manifest["sha256"]
-              })
+              parts = [archive]
 
-          manifest_path = release / (name + ".manifest.json")
+          manifest = {
+              "archive": archive.name,
+              "platform": os.environ["PLATFORM"],
+              "architecture": os.environ["ARCH"],
+              "parts": [
+                  {
+                      "name": part.name,
+                      "size": part.stat().st_size,
+                      "sha256": digest(part),
+                  }
+                  for part in parts
+              ],
+          }
 
-          manifest_path.write_text(
-              json.dumps(manifest, indent=2),
-              encoding="utf-8"
+          (release / f"{name}.manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n"
           )
 
-          checksum_path = release / (name + ".sha256")
-
-          with checksum_path.open("w", encoding="utf-8") as f:
-              for item in manifest["parts"]:
-                  f.write(
-                      item["sha256"]
-                      + "  "
-                      + item["name"]
-                      + "\n"
-                  )
-
-          for p in release.iterdir():
-              print(p.name, p.stat().st_size)
+          (release / f"{name}.sha256").write_text(
+              "".join(
+                  f"{item['sha256']}  {item['name']}\n"
+                  for item in manifest["parts"]
+              )
+          )
           PY
 
-      # ====================================
-      # 直接上传到 GitHub Release
-      # 不使用 Actions Artifact
-      # ====================================
-
-      - name: Upload files to Release
+      - name: Upload release files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          for FILE in "$RELEASE_DIR"/*; do
-
-            echo "Uploading: $FILE"
-
-            SUCCESS=false
-
-            for ATTEMPT in 1 2 3 4 5; do
-
-              if gh release upload "$RELEASE_TAG" \
-                "$FILE" \
-                --repo "$GITHUB_REPOSITORY" \
-                --clobber
-              then
-                SUCCESS=true
-                break
-              fi
-
-              sleep $((ATTEMPT * 10))
-
-            done
-
-            if [[ "$SUCCESS" != "true" ]]; then
-              echo "::error::Upload failed: $FILE"
-              exit 1
-            fi
-
+          for file in "$RELEASE_DIR"/*; do
+            gh release upload "$RELEASE_TAG" "$file" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
           done
 
-  # ========================================
-  # 全部编译成功后正式发布
-  # ========================================
-
   publish:
-    needs:
-      - prepare
-      - build
-
+    needs: [prepare, build]
     runs-on: ubuntu-latest
 
     steps:
-      - name: Publish release
+      - name: Publish draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -1215,8 +592,3 @@ jobs:
           gh release edit "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft=false
-
-          echo "## Build completed" >> "$GITHUB_STEP_SUMMARY"
-
-          echo "[Download Release](https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG)" \
-            >> "$GITHUB_STEP_SUMMARY"
