@@ -108,9 +108,9 @@ jobs:
       SOURCE_DIR: ${{ inputs.source_dir }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       SPLIT_SIZE: ${{ inputs.split_size }}
-      OUTPUT_DIR: ${{ runner.temp }}/compiled
-      BUILD_DIR: ${{ runner.temp }}/native-build
-      RELEASE_DIR: ${{ runner.temp }}/release-files
+            OUTPUT_DIR: ${{ github.workspace }}/.ci-output
+      BUILD_DIR: ${{ github.workspace }}/.ci-build
+      RELEASE_DIR: ${{ github.workspace }}/.ci-release
 
     steps:
       - uses: actions/checkout@v4
