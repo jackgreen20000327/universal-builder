@@ -1,0 +1,170 @@
+name: Journal - Build and Test
+
+# Save as .github/workflows/journal-tests.yml.
+# Tests only: no Release creation, uploads, or repository writes.
+on:
+  push:
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/journal-tests.yml'
+  pull_request:
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/journal-tests.yml'
+  workflow_dispatch:
+    inputs:
+      source_file:
+        description: 'journal.rs path (empty = find automatically)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: journal-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
+      REQUESTED_SOURCE: ${{ inputs.source_file }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install rust-script
+        run: cargo install rust-script --version 0.36.0 --locked
+
+      - name: Locate and validate journal source
+        run: |
+          python <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          requested = os.environ.get('REQUESTED_SOURCE', '').strip()
+          if requested:
+              source = (root / requested).resolve()
+              if not source.is_relative_to(root) or not source.is_file():
+                  raise RuntimeError('source_file must name a file inside the repository')
+          else:
+              ignored = {'.git', 'target', 'vendor', 'node_modules'}
+              candidates = []
+              for base, dirs, files in os.walk(root):
+                  dirs[:] = [d for d in dirs if d not in ignored]
+                  if 'journal.rs' in files:
+                      candidates.append(Path(base) / 'journal.rs')
+              if len(candidates) != 1:
+                  raise RuntimeError(
+                      f'Expected exactly one journal.rs, found {len(candidates)}. '
+                      'Use the manual source_file input to select one.'
+                  )
+              source = candidates[0].resolve()
+
+          text = source.read_text(encoding='utf-8')
+          marker = '//! ```cargo'
+          if marker not in text:
+              raise RuntimeError('journal.rs must contain its embedded cargo manifest')
+          manifest = text.split(marker, 1)[1].split('//! ```', 1)[0]
+          parsed = tomllib.loads('\n'.join(
+              line.removeprefix('//!').removeprefix(' ')
+              for line in manifest.splitlines()
+          ))
+          if not parsed.get('dependencies'):
+              raise RuntimeError('Embedded manifest has no dependencies')
+          if '#[test]' not in text:
+              raise RuntimeError('No embedded regression tests found; use the updated journal.rs')
+          if any(c in str(source) for c in '\r\n'):
+              raise RuntimeError('Source path contains a newline')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'JOURNAL_SOURCE={source.as_posix()}\n')
+          print(f'Testing {source.relative_to(root)}')
+          PY
+
+      - name: Run embedded regression tests
+        run: |
+          python <<'PY'
+          import os
+          import subprocess
+          subprocess.run(
+              ['rust-script', '--debug', '--test', os.environ['JOURNAL_SOURCE']],
+              check=True,
+          )
+          PY
+
+      - name: Verify standalone release build
+        run: |
+          python <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          source = os.environ['JOURNAL_SOURCE']
+          package = Path(subprocess.check_output(
+              ['rust-script', '--package', source], text=True
+          ).strip())
+          manifest = package / 'Cargo.toml'
+          # Compile only. Never launch the interactive TUI on a CI runner.
+          subprocess.run([
+              'cargo', 'build', '--release', '--manifest-path', str(manifest)
+          ], check=True)
+          metadata = json.loads(subprocess.check_output([
+              'cargo', 'metadata', '--no-deps', '--format-version=1',
+              '--manifest-path', str(manifest)
+          ], text=True))
+          suffix = '.exe' if os.name == 'nt' else ''
+          binaries = [
+              Path(metadata['target_directory']) / 'release' / (target['name'] + suffix)
+              for item in metadata['packages']
+              if Path(item['manifest_path']).resolve() == manifest.resolve()
+              for target in item['targets']
+              if 'bin' in target['kind']
+          ]
+          if not binaries or not all(p.is_file() for p in binaries):
+              raise RuntimeError('Release build produced no expected executable')
+          for binary in binaries:
+              print(f'Compiled: {binary.name} ({binary.stat().st_size} bytes)')
+          PY
+
+      - name: Write job summary
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          python <<'PY'
+          import os
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write('## Journal build and test\n\n')
+              f.write(f"Result: {os.environ['JOB_RESULT']}\n\n")
+              f.write('Checks: embedded Cargo manifest, Rust regression tests, standalone release compilation.\n\n')
+              f.write('Interactive editor round trips and desktop screenshots are not covered by this workflow.\n')
+          PY
