@@ -3,6 +3,9 @@
 //! Run with rust-script (recommended): `rust-script journal.rs [JOURNAL_DIR]`
 //! Or cargo-script: `cargo script journal.rs -- [JOURNAL_DIR]`
 //! The default directory is `~/journal`.
+//! m switches Diary / Calendar. Each mode has its own / search.
+//! Diaries: JOURNAL_DIR/YYYY-MM-DD.md. Calendar tasks: JOURNAL_DIR/calendar/YYYY-MM-DD.md.
+//! n adds calendar tasks; Space toggles tasks. e edits the current mode's file.
 //!
 //! ```cargo
 //! [package]
@@ -15,6 +18,8 @@
 //! ratatui = "=0.29.0"
 //! tui-markdown = { version = "=0.3.0", default-features = false }
 //! shell-words = "=1.1.0"
+//! pulldown-cmark = "=0.12.2"
+//! tempfile = "3.14"
 //! ```
 
 use std::{
@@ -50,10 +55,28 @@ struct Entry {
     body: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Focus { Calendar, Entries, Reader }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus { Calendar, Entries, Tasks, Reader }
 
-enum Input { Normal, Search(String), Date(String), Help }
+enum Input { Normal, Search(String), Date(String), Task(String), Help }
+
+#[derive(Debug)]
+struct DailyTask { marker: usize, done: bool, text: String }
+
+fn daily_tasks(body: &str) -> Vec<DailyTask> {
+    use pulldown_cmark::{Event, Options, Parser};
+    Parser::new_ext(body, Options::ENABLE_TASKLISTS).into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::TaskListMarker(done) = event else { return None; };
+            let start = body[..range.start].rfind('\n').map_or(0, |p| p + 1);
+            let end = body[range.start..].find('\n').map_or(body.len(), |p| range.start + p);
+            let line = &body[start..end];
+            let offset = line.find(if done { "[x]" } else { "[ ]" })
+                .or_else(|| if done { line.find("[X]") } else { None })?;
+            Some(DailyTask { marker: start + offset + 1, done,
+                text: line[offset + 3..].trim().to_owned() })
+        }).collect()
+}
 
 struct App {
     dir: PathBuf,
@@ -61,8 +84,11 @@ struct App {
     selected: NaiveDate,
     month: NaiveDate,
     entries: Vec<Entry>,
+    agenda: Vec<Entry>,
+    calendar_mode: bool,
     shown: Vec<usize>,
     list: ListState,
+    task_list: ListState,
     focus: Focus,
     input: Input,
     scroll: u16,
@@ -76,8 +102,9 @@ impl App {
         let mut app = Self {
             dir, today, selected: today,
             month: today.with_day(1).expect("day one is valid"),
-            entries: Vec::new(), shown: Vec::new(), list: ListState::default(),
-            focus: Focus::Calendar, input: Input::Normal, scroll: 0, full: false,
+            entries: Vec::new(), agenda: Vec::new(), calendar_mode: false,
+            shown: Vec::new(), list: ListState::default(), task_list: ListState::default(),
+            focus: Focus::Entries, input: Input::Normal, scroll: 0, full: false,
             status: String::new(),
         };
         app.refresh();
@@ -85,6 +112,16 @@ impl App {
     }
 
     fn path_for(&self, date: NaiveDate) -> PathBuf { self.dir.join(format!("{date}.md")) }
+    fn calendar_path(&self, date: NaiveDate) -> PathBuf { self.dir.join("calendar").join(format!("{date}.md")) }
+    fn active_entries(&self) -> &[Entry] { if self.calendar_mode { &self.agenda } else { &self.entries } }
+    fn switch_mode(&mut self) {
+        self.calendar_mode = !self.calendar_mode;
+        self.focus = if self.calendar_mode { Focus::Calendar } else { Focus::Entries };
+        self.full = false; self.scroll = 0; self.input = Input::Normal;
+        self.list.select(None); self.task_list.select(None);
+        self.apply_filter(); self.select_date_in_list();
+        self.status = if self.calendar_mode { "Calendar mode: / searches calendar tasks" } else { "Diary mode: / searches diary titles and content" }.into();
+    }
 
     fn refresh(&mut self) {
         self.entries.clear();
@@ -109,23 +146,119 @@ impl App {
             Err(e) => self.status = format!("Cannot scan journal directory: {e}"),
         }
         self.entries.sort_by(|a, b| b.date.cmp(&a.date));
+        self.agenda.clear();
+        match fs::read_dir(self.dir.join("calendar")) {
+            Ok(files) => for result in files {
+                let result = result.and_then(|entry| {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("md") { return Ok(None); }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return Ok(None); };
+                    let Ok(date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else { return Ok(None); };
+                    let body = fs::read_to_string(&path)?;
+                    Ok(Some(Entry { date, title: title_of(&body, date), body }))
+                });
+                match result {
+                    Ok(Some(entry)) => self.agenda.push(entry),
+                    Ok(None) => {},
+                    Err(e) => self.status = format!("Cannot read calendar: {e}"),
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => self.status = format!("Cannot scan calendar: {e}"),
+        }
+        self.agenda.sort_by(|a,b| b.date.cmp(&a.date));
         self.apply_filter();
         self.select_date_in_list();
     }
 
     fn apply_filter(&mut self) {
         let query = match &self.input { Input::Search(q) => q.to_lowercase(), _ => String::new() };
-        self.shown = self.entries.iter().enumerate().filter_map(|(i, e)| {
-            (query.is_empty() || format!("{}\n{}", e.title, e.body).to_lowercase().contains(&query)).then_some(i)
+        self.shown = self.active_entries().iter().enumerate().filter_map(|(i, e)| {
+            (query.is_empty() || format!("{}\n{}\n{}", e.date, e.title, e.body).to_lowercase().contains(&query)).then_some(i)
         }).collect();
         let selected = self.list.selected().unwrap_or(0).min(self.shown.len().saturating_sub(1));
         self.list.select((!self.shown.is_empty()).then_some(selected));
     }
 
-    fn current_entry(&self) -> Option<&Entry> { self.entries.iter().find(|e| e.date == self.selected) }
+    fn current_entry(&self) -> Option<&Entry> { self.active_entries().iter().find(|e| e.date == self.selected) }
+    fn task_body(&self) -> &str { self.agenda.iter().find(|e| e.date == self.selected).map_or("", |e| e.body.as_str()) }
+
+    fn current_tasks(&self) -> Vec<DailyTask> {
+        daily_tasks(self.task_body())
+    }
+
+    fn move_task(&mut self, delta: isize) {
+        let count = self.current_tasks().len();
+        if count == 0 { self.task_list.select(None); return; }
+        self.task_list.select(Some((self.task_list.selected().unwrap_or(0) as isize + delta)
+            .clamp(0, count as isize - 1) as usize));
+    }
+
+    fn save_tasks(&mut self, expected: &str, next: &str) -> io::Result<()> {
+        let path = self.calendar_path(self.selected);
+        let read_current = || match fs::read_to_string(&path) {
+            Ok(s) => Ok(s),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        };
+        if read_current()? != expected {
+            return Err(io::Error::new(io::ErrorKind::Other, "Journal changed externally. Press r before editing tasks."));
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(io::ErrorKind::Other, "Task writes to symlinks are disabled; use e to edit."));
+        }
+        let parent = self.dir.join("calendar");
+        fs::create_dir_all(&parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+        if let Ok(meta) = fs::metadata(&path) { temp.as_file().set_permissions(meta.permissions())?; }
+        temp.write_all(next.as_bytes())?;
+        temp.as_file().sync_all()?;
+        if read_current()? != expected {
+            return Err(io::Error::new(io::ErrorKind::Other, "Journal changed during save. Press r to reload."));
+        }
+        temp.persist(&path).map_err(|e| e.error)?;
+        self.refresh();
+        self.status = "Daily TODO saved".into();
+        Ok(())
+    }
+
+    fn add_task(&mut self, text: &str) -> io::Result<()> {
+        let text = text.trim();
+        if text.is_empty() || text.contains(['\r', '\n']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Enter a nonempty, single-line task."));
+        }
+        let expected = self.task_body().to_owned();
+        let end = if expected.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut next = expected.clone();
+        if next.is_empty() { next = format!("# {}{end}", self.selected); }
+        // Insert a new task section before the document, so an unfinished code
+        // fence or HTML block at the end cannot swallow the newly added task.
+        let heading_end = if next.starts_with("# ") { next.find('\n').map_or(next.len(), |i| i + 1) } else { 0 };
+        if heading_end == next.len() && !next.ends_with('\n') { next.push_str(end); }
+        if let Some(task) = daily_tasks(&next).first() {
+            let insertion = next[..task.marker].rfind('\n').map_or(0, |i| i + 1);
+            next.insert_str(insertion, &format!("- [ ] {text}{end}"));
+        } else {
+            let insertion = if heading_end > 0 { next.find('\n').map_or(next.len(), |i| i + 1) } else { 0 };
+            next.insert_str(insertion, &format!("{end}## TODO{end}{end}- [ ] {text}{end}{end}"));
+        }
+        self.save_tasks(&expected, &next)?;
+        self.task_list.select(Some(0));
+        Ok(())
+    }
+
+    fn toggle_task(&mut self) -> io::Result<()> {
+        let tasks = self.current_tasks();
+        let Some(task) = self.task_list.selected().and_then(|i| tasks.get(i)) else { return Ok(()); };
+        let expected = self.task_body().to_owned();
+        let mut next = expected.clone();
+        next.replace_range(task.marker..task.marker + 1, if task.done { " " } else { "x" });
+        self.save_tasks(&expected, &next)
+    }
 
     fn select_date_in_list(&mut self) {
-        self.list.select(self.shown.iter().position(|&i| self.entries[i].date == self.selected));
+        let position = self.shown.iter().position(|&i| self.active_entries()[i].date == self.selected);
+        self.list.select(position);
     }
 
     fn select_list(&mut self, delta: isize) {
@@ -135,7 +268,7 @@ impl App {
             None => 0,
         };
         self.list.select(Some(next));
-        self.selected = self.entries[self.shown[next]].date;
+        self.selected = self.active_entries()[self.shown[next]].date;
         self.month = self.selected.with_day(1).expect("day one is valid");
         self.scroll = 0;
     }
@@ -163,14 +296,14 @@ impl App {
     }
 
     fn jump_entry(&mut self, delta: isize) {
-        if self.entries.is_empty() { return; }
+        if self.active_entries().is_empty() { return; }
         let next = if delta > 0 {
-            self.entries.iter().position(|e| e.date < self.selected)
+            self.active_entries().iter().position(|e| e.date < self.selected)
         } else {
-            self.entries.iter().rposition(|e| e.date > self.selected)
+            self.active_entries().iter().rposition(|e| e.date > self.selected)
         };
         let Some(next) = next else { return; };
-        self.selected = self.entries[next].date;
+        self.selected = self.active_entries()[next].date;
         self.month = self.selected.with_day(1).expect("day one is valid");
         self.select_date_in_list(); self.scroll = 0;
     }
@@ -186,8 +319,8 @@ impl App {
         };
         let program = words.first().and_then(|s| find_editor(s))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Editor not found: {editor}")))?;
-        let path = self.path_for(self.selected);
-        fs::create_dir_all(&self.dir)?;
+        let path = if self.calendar_mode { self.calendar_path(self.selected) } else { self.path_for(self.selected) };
+            if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
         match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => writeln!(file, "# {}", self.selected)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
@@ -313,19 +446,34 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let columns = Layout::default().direction(Direction::Horizontal)
         .constraints([Constraint::Length(sidebar), Constraint::Min(0)]).split(outer[0]);
     let left = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(4)]).split(columns[0]);
-    let dated: HashSet<_> = app.entries.iter().map(|e| e.date).collect();
+        .constraints([Constraint::Length(if app.calendar_mode { 10 } else { 0 }), Constraint::Min(4)]).split(columns[0]);
+    let dated: HashSet<_> = app.agenda.iter().map(|e| e.date).collect();
     let cal_title = format!(" Calendar  {} ", app.month.format("%B %Y"));
-    frame.render_widget(
+    if app.calendar_mode { frame.render_widget(
         Paragraph::new(calendar_lines(app, &dated))
             .alignment(ratatui::layout::Alignment::Center)
             .block(block(&cal_title, app.focus == Focus::Calendar))
             .style(Style::default().fg(Color::Gray)),
         left[0],
-    );
+    ); }
+    if app.calendar_mode && !matches!(app.input, Input::Search(_)) {
+        let tasks = app.current_tasks();
+        let done = tasks.iter().filter(|t| t.done).count();
+        let selected = app.task_list.selected().unwrap_or(0).min(tasks.len().saturating_sub(1));
+        app.task_list.select((!tasks.is_empty()).then_some(selected));
+        let title = format!(" TODO  {}/{} done ", done, tasks.len());
+        let items: Vec<_> = tasks.iter().map(|task| ListItem::new(format!("[{}] {}",
+            if task.done { "x" } else { " " }, fit_title(&task.text, left[1].width.saturating_sub(8) as usize)))).collect();
+        if items.is_empty() {
+            frame.render_widget(Paragraph::new("\n No tasks for this date.\n n: add task\n e: edit calendar file").block(block(&title, app.focus == Focus::Tasks)), left[1]);
+        } else {
+            frame.render_stateful_widget(List::new(items).block(block(&title, app.focus == Focus::Tasks)).highlight_symbol("› ")
+                .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan)), left[1], &mut app.task_list);
+        }
+    } else {
     let title_width = left[1].width.saturating_sub(4) as usize;
     let items: Vec<_> = app.shown.iter().enumerate().map(|(position, &i)| {
-        let e = &app.entries[i];
+        let e = &app.active_entries()[i];
         let selected = app.list.selected() == Some(position);
         let fg = if selected { Color::Black } else { Color::Reset };
         ListItem::new(vec![
@@ -336,8 +484,8 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         ])
     }).collect();
     let entries_title = if matches!(app.input, Input::Search(_)) {
-        format!(" Results  {}/{} ", app.shown.len(), app.entries.len())
-    } else { format!(" Entries  {} ", app.entries.len()) };
+        format!(" {} search  {}/{} ", if app.calendar_mode { "Calendar" } else { "Diary" }, app.shown.len(), app.active_entries().len())
+    } else { format!(" Diary  {} ", app.entries.len()) };
     let entries = if items.is_empty() {
         vec![ListItem::new(Span::styled("No matching entries", Style::default().fg(Color::DarkGray)))]
     } else { items };
@@ -348,14 +496,16 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)),
         left[1], &mut app.list,
     );
+    }
     draw_reader(frame, columns[1], app, false);
     }
     let hint = match &app.input {
         Input::Search(q) => format!(" / {q}_\n Up/Down choose   Enter open   Esc cancel"),
         Input::Date(s) => format!(" Date: {s}_\n YYYY-MM-DD   Enter jump   Esc cancel"),
+        Input::Task(s) => format!(" New task: {}_\n Enter save   Esc cancel   {}", fit_title(s, area.width.saturating_sub(12) as usize), app.status),
         _ => {
             let state = if app.status.is_empty() { "h/l day  H/L month  j/k move  t today" } else { &app.status };
-            format!(" Tab focus  e edit  / search  f full  ? help  q quit\n {state}")
+            format!(" {} | m switch  Tab focus  / search  e edit  ? help  q quit\n {state}", if app.calendar_mode { "Calendar: n add, Space toggle" } else { "Diary: f fullscreen" })
         }
     };
     frame.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::Gray)), outer[1]);
@@ -389,8 +539,10 @@ fn fit_title(title: &str, width: usize) -> String {
 }
 
 fn draw_reader(frame: &mut ratatui::Frame, area: Rect, app: &App, full: bool) {
-    let title = format!(" Journal  {} · {} ", app.selected, app.selected.format("%A"));
-    let body = app.current_entry().map(|e| e.body.as_str()).unwrap_or("_No journal entry for this date. Press e to create one._");
+    let title = format!(" {}  {} · {} ", if app.calendar_mode { "Calendar" } else { "Journal" }, app.selected, app.selected.format("%A"));
+    let body = app.current_entry().map(|e| e.body.as_str()).unwrap_or(if app.calendar_mode {
+        "_No calendar tasks for this date. Press n to add, or e to edit._"
+    } else { "_No journal entry for this date. Press e to create one._" });
     // tui-markdown may borrow from `body`; keep both within this render call.
     let mut markdown = tui_markdown::from_str(body);
     // The renderer's H1 palette is too faint on a cyan background.
@@ -418,8 +570,8 @@ fn draw_reader(frame: &mut ratatui::Frame, area: Rect, app: &App, full: bool) {
 }
 
 fn help(frame: &mut ratatui::Frame, area: Rect) {
-    let text = "Keys\n\nTab focus panel · h/l day · H/L month · j/k list or scroll\n[/] previous/next entry · Enter open selected · e/i edit\nt today · g jump date · / search · f fullscreen · r refresh\nEsc close · q quit\n\nPress Esc or ? to close.";
-    let popup = centered(area, 70, 55);
+    let text = "Keys\n\nm switch Diary / Calendar (separate files)\nTab cycle panels in current mode\n/ search only current mode · Enter open result\nh/l day · H/L month · j/k move or scroll\nCalendar: n add task · Space toggle (TODO focus)\ne/i edit current mode's Markdown file\n[/] previous/next date with entries\nt today · g date · f fullscreen · r refresh\nEsc close · q quit\n\nPress Esc or ? to close.";
+    let popup = centered(area, 90, 85);
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(text).block(Block::default().title(" Help ").borders(Borders::ALL)).wrap(Wrap { trim: false }), popup);
 }
@@ -434,13 +586,20 @@ fn normal_key(app: &mut App, key: KeyEvent, tui: &mut Tui) -> io::Result<bool> {
         KeyCode::Char('q') => return Ok(true),
         KeyCode::Tab => {
             app.full = false;
-            app.focus = match app.focus { Focus::Calendar => Focus::Entries, Focus::Entries => Focus::Reader, Focus::Reader => Focus::Calendar };
+            app.focus = if app.calendar_mode {
+                match app.focus { Focus::Calendar => Focus::Tasks, Focus::Tasks => Focus::Reader, _ => Focus::Calendar }
+            } else { if app.focus == Focus::Entries { Focus::Reader } else { Focus::Entries } };
         },
+        KeyCode::Char('m') => app.switch_mode(),
         KeyCode::Char('?') => app.input = Input::Help,
         KeyCode::Char('f') => { app.full = !app.full; app.focus = Focus::Reader; },
         KeyCode::Char('t') => { app.selected = app.today; app.month = app.today.with_day(1).unwrap(); app.scroll = 0; app.select_date_in_list(); },
         KeyCode::Char('r') => app.refresh(),
         KeyCode::Char('g') => app.input = Input::Date(String::new()),
+        KeyCode::Char('n') if app.calendar_mode => { app.full = false; app.focus = Focus::Tasks; app.status.clear(); app.input = Input::Task(String::new()); },
+        KeyCode::Char(' ') if app.focus == Focus::Tasks => {
+            if let Err(e) = app.toggle_task() { app.status = e.to_string(); }
+        },
         KeyCode::Char('/') => { app.input = Input::Search(String::new()); app.apply_filter(); },
         KeyCode::Char('e') | KeyCode::Char('i') => if let Err(e) = app.edit(tui) { app.status = format!("Edit failed: {e}"); },
         KeyCode::Char('h') | KeyCode::Left => app.change_date(-1),
@@ -450,11 +609,13 @@ fn normal_key(app: &mut App, key: KeyEvent, tui: &mut Tui) -> io::Result<bool> {
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
             Focus::Calendar => app.change_date(7),
             Focus::Entries => app.select_list(1),
+            Focus::Tasks => app.move_task(1),
             Focus::Reader => app.scroll = app.scroll.saturating_add(1),
         },
         KeyCode::Char('k') | KeyCode::Up => match app.focus {
             Focus::Calendar => app.change_date(-7),
             Focus::Entries => app.select_list(-1),
+            Focus::Tasks => app.move_task(-1),
             Focus::Reader => app.scroll = app.scroll.saturating_sub(1),
         },
         KeyCode::Enter => {
@@ -484,15 +645,23 @@ fn input_key(app: &mut App, key: KeyEvent) -> bool {
         return false;
     }
     if key.code == KeyCode::Enter {
+        if let Input::Task(text) = &app.input {
+            let text = text.clone();
+            match app.add_task(&text) {
+                Ok(()) => { app.input = Input::Normal; app.focus = Focus::Tasks; },
+                Err(e) => app.status = e.to_string(),
+            }
+            return false;
+        }
         match &app.input {
-            Input::Search(_) => { if let Some(i) = app.list.selected() { app.selected = app.entries[app.shown[i]].date; app.month = app.selected.with_day(1).unwrap(); app.focus = Focus::Reader; app.scroll = 0; } },
+            Input::Search(_) => { if let Some(i) = app.list.selected() { app.selected = app.active_entries()[app.shown[i]].date; app.month = app.selected.with_day(1).unwrap(); app.focus = if app.calendar_mode { Focus::Tasks } else { Focus::Reader }; app.scroll = 0; } },
             Input::Date(s) => match NaiveDate::parse_from_str(s, "%Y-%m-%d") { Ok(date) => { app.selected = date; app.month = date.with_day(1).unwrap(); app.scroll = 0; app.select_date_in_list(); }, Err(_) => app.status = "Invalid date; use YYYY-MM-DD".into() },
             _ => {}
         }
         app.input = Input::Normal; app.apply_filter(); app.select_date_in_list(); return false;
     }
-    if key.code == KeyCode::Backspace { match &mut app.input { Input::Search(s) | Input::Date(s) => { s.pop(); }, _ => {} } }
-    else if let KeyCode::Char(c) = key.code { match &mut app.input { Input::Search(s) | Input::Date(s) => s.push(c), _ => {} } }
+    if key.code == KeyCode::Backspace { match &mut app.input { Input::Search(s) | Input::Date(s) | Input::Task(s) => { s.pop(); }, _ => {} } }
+    else if let KeyCode::Char(c) = key.code { match &mut app.input { Input::Search(s) | Input::Date(s) | Input::Task(s) => s.push(c), _ => {} } }
     if matches!(app.input, Input::Search(_)) { app.list.select(None); app.apply_filter(); }
     false
 }
@@ -603,7 +772,8 @@ mod tests {
     }
     #[test]
     fn eighty_columns_show_all_weekdays() {
-        assert!(screen(&mut app(),80,24).contains("Mo  Tu  We  Th  Fr  Sa  Su"));
+        let mut a = app(); a.switch_mode();
+        assert!(screen(&mut a,80,24).contains("Mo  Tu  We  Th  Fr  Sa  Su"));
     }
     #[test]
     fn fullscreen_keeps_search_and_help_visible() {
@@ -626,6 +796,80 @@ mod tests {
         assert_eq!(fit_title("阅读测试", 5), "阅读…");
         assert_eq!(fit_title("阅读", 4), "阅读");
         assert_eq!(fit_title("阅读", 0), "");
+    }
+    #[test]
+    fn markdown_tasks_ignore_fenced_examples() {
+        let body = "# 日记\n\n- [ ] 阅读文档\n- [x] 完成\n\n```md\n- [ ] 只是示例\n```\n";
+        let found = daily_tasks(body);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "阅读文档");
+        assert!(!found[0].done);
+        assert!(found[1].done);
+        assert_eq!(&body[found[0].marker..found[0].marker + 1], " ");
+    }
+    #[test]
+    fn daily_task_save_toggle_and_external_conflict() {
+        let dir = tempfile::tempdir().expect("temporary journal");
+        let mut a = App::new(dir.path().to_owned());
+        a.selected = date("2026-11-29");
+        a.add_task("阅读 Rust").expect("first task");
+        a.add_task("整理笔记").expect("second task");
+        let path = a.calendar_path(a.selected);
+        let body = fs::read_to_string(&path).expect("read saved journal");
+        assert_eq!(body.matches("## TODO").count(), 1);
+        assert!(!a.path_for(a.selected).exists(), "Adding calendar tasks must not create a diary");
+        assert_eq!(daily_tasks(&body).len(), 2);
+        assert_eq!(daily_tasks(&body)[0].text, "整理笔记");
+        a.task_list.select(Some(0));
+        a.toggle_task().expect("complete");
+        assert!(a.current_tasks()[0].done);
+        fs::write(&path, "# External edit\n").expect("external edit");
+        assert!(a.toggle_task().is_err());
+        assert_eq!(fs::read_to_string(&path).expect("read external"), "# External edit\n");
+    }
+    #[test]
+    fn empty_task_does_not_create_journal() {
+        let dir = tempfile::tempdir().expect("temporary journal");
+        let mut a = App::new(dir.path().to_owned());
+        assert!(a.add_task("   ").is_err());
+        assert!(!a.path_for(a.selected).exists());
+        assert!(!a.calendar_path(a.selected).exists());
+        a.switch_mode();
+        a.focus = Focus::Tasks;
+        assert!(screen(&mut a, 80, 24).contains("No tasks for this date"));
+    }
+    #[test]
+    fn diary_and_calendar_search_are_isolated() {
+        let mut a = app();
+        a.agenda = vec![Entry { date: date("2026-12-03"), title: "购物".into(), body: "- [ ] 买牛奶\n".into() }];
+        a.input = Input::Search("牛奶".into()); a.apply_filter();
+        assert!(a.shown.is_empty(), "Diary search must not include calendar tasks");
+        a.switch_mode();
+        a.input = Input::Search("牛奶".into()); a.apply_filter();
+        assert_eq!(a.shown.len(), 1);
+        input_key(&mut a, key(KeyCode::Enter));
+        assert_eq!(a.selected, date("2026-12-03"));
+        assert_eq!(a.focus, Focus::Tasks);
+        assert_eq!(a.current_tasks()[0].text, "买牛奶");
+        a.input = Input::Search("蓝鲸".into()); a.apply_filter();
+        assert!(a.shown.is_empty(), "Calendar search must not include diary text");
+        a.switch_mode();
+        a.input = Input::Search("蓝鲸".into()); a.apply_filter();
+        assert_eq!(a.shown.len(), 2);
+    }
+    #[test]
+    fn storage_separation_survives_reload() {
+        let dir = tempfile::tempdir().expect("temporary journal");
+        let mut a = App::new(dir.path().to_owned());
+        a.selected = date("2026-11-29");
+        fs::write(a.path_for(a.selected), "# 私人日记\n\n今天读书。\n").expect("diary");
+        a.refresh();
+        a.add_task("买牛奶").expect("calendar task");
+        assert_eq!(a.entries.len(), 1);
+        assert_eq!(a.agenda.len(), 1);
+        assert_eq!(fs::read_to_string(a.path_for(a.selected)).expect("diary"), "# 私人日记\n\n今天读书。\n");
+        a.switch_mode();
+        assert!(a.current_entry().expect("calendar").body.contains("买牛奶"));
     }
     #[test]
     fn no_matches_and_small_windows_are_safe() {
