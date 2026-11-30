@@ -177,10 +177,45 @@ jobs:
 
       - name: Setup Rust
         if: steps.detect.outputs.rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.platform == 'windows' && (matrix.arch == 'amd64' && 'stable-x86_64-pc-windows-msvc' || 'stable-aarch64-pc-windows-msvc') || 'stable' }}
+
+      # Git Bash prepends Git's usr/bin, which contains an unrelated link.exe.
+      # An absolute Cargo linker setting survives shell-specific PATH changes.
+      - name: Pin the Microsoft linker for Rust (Windows)
+        if: matrix.platform == 'windows' && steps.detect.outputs.rust == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetArch = if ($env:ARCH -eq 'amd64') { 'x64' } else { 'arm64' }
+          $expectedHost = if ($env:ARCH -eq 'amd64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          $version = & rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'rustc -vV failed' }
+          $hostLine = $version | Where-Object { $_ -like 'host: *' } | Select-Object -First 1
+          if (-not $hostLine) { throw 'Cannot determine Rust host triple' }
+          $rustHost = $hostLine.Substring(6).Trim()
+          if ($rustHost -ne $expectedHost) {
+            throw "Rust host $rustHost does not match requested $expectedHost"
+          }
+          if (-not $env:VCToolsInstallDir) { throw 'MSVC environment was not initialized' }
+          $candidates = @()
+          if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+            $candidates += Join-Path $env:VCToolsInstallDir "bin/Hostarm64/$targetArch/link.exe"
+          }
+          $candidates += Join-Path $env:VCToolsInstallDir "bin/Hostx64/$targetArch/link.exe"
+          $linker = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $linker) { throw "Microsoft link.exe not found for $targetArch" }
+          $linker = (Resolve-Path -LiteralPath $linker).Path
+          $variable = 'CARGO_TARGET_' + $rustHost.ToUpperInvariant().Replace('-', '_') + '_LINKER'
+          "$variable=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # The build script and application both use this native host triple.
+          Write-Host "Rust host: $rustHost"
+          Write-Host "Cargo linker: $linker"
 
       - name: Setup rust-script
         if: steps.detect.outputs.rust == 'true'
+        shell: ${{ matrix.platform == 'windows' && 'pwsh' || 'bash' }}
         run: cargo install rust-script --version 0.36.0 --locked
 
       - name: Initialise output directories
