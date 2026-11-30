@@ -547,7 +547,29 @@ mod tests {
     fn screen(a: &mut App, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w,h)).expect("test terminal");
         terminal.draw(|f| draw(f,a)).expect("draw");
-        terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<Vec<_>>().join("")
+        buffer_text(terminal.backend().buffer())
+    }
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for row in buffer.content.chunks(usize::from(buffer.area.width).max(1)) {
+            let mut column = 0;
+            while column < row.len() {
+                let symbol = row[column].symbol();
+                text.push_str(symbol);
+                // Wide glyphs occupy multiple cells. The following cell is a
+                // placeholder, not a visible space between Chinese characters.
+                column += Span::raw(symbol).width().max(1);
+            }
+            text.push('\n');
+        }
+        text
+    }
+    #[test]
+    fn screen_text_preserves_chinese_and_real_spaces() {
+        let mut terminal = Terminal::new(TestBackend::new(24, 2)).expect("test terminal");
+        terminal.draw(|f| f.render_widget(Paragraph::new("蓝鲸_ 中 文"), f.area())).expect("draw");
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.starts_with("蓝鲸_ 中 文"), "{text:?}");
     }
     #[test]
     fn search_can_choose_and_resync() {
@@ -586,9 +608,11 @@ mod tests {
     #[test]
     fn fullscreen_keeps_search_and_help_visible() {
         let mut a=app(); a.full=true; a.input=Input::Search("蓝鲸".into()); a.apply_filter();
-        assert!(screen(&mut a,80,24).contains("蓝鲸_"));
+        let search = screen(&mut a,80,24);
+        assert!(search.contains("蓝鲸_"), "Search input not visible:\n{search}");
         a.input=Input::Help;
-        assert!(screen(&mut a,80,24).contains("Press Esc or ?"));
+        let help = screen(&mut a,80,24);
+        assert!(help.contains("Press Esc or ?"), "Help not visible:\n{help}");
     }
     #[test]
     fn escape_closes_input_before_fullscreen() {
