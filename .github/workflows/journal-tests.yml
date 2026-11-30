@@ -121,7 +121,7 @@ jobs:
           import os
           import subprocess
           subprocess.run(
-              ['rust-script', '--debug', '--test', os.environ['JOURNAL_SOURCE']],
+              ['rust-script', '--test', os.environ['JOURNAL_SOURCE']],
               check=True,
           )
           PY
