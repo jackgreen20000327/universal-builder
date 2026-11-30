@@ -213,9 +213,14 @@ jobs:
           Write-Host "Rust host: $rustHost"
           Write-Host "Cargo linker: $linker"
 
-      - name: Setup rust-script
-        if: steps.detect.outputs.rust == 'true'
-        shell: ${{ matrix.platform == 'windows' && 'pwsh' || 'bash' }}
+      - name: Setup rust-script (Windows)
+        if: steps.detect.outputs.rust == 'true' && matrix.platform == 'windows'
+        shell: pwsh
+        run: cargo install rust-script --version 0.36.0 --locked
+
+      - name: Setup rust-script (Linux and macOS)
+        if: steps.detect.outputs.rust == 'true' && matrix.platform != 'windows'
+        shell: bash
         run: cargo install rust-script --version 0.36.0 --locked
 
       - name: Initialise output directories
